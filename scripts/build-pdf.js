@@ -10,12 +10,20 @@ const rootDir = path.resolve(__dirname, "..");
 
 const args = process.argv.slice(2);
 const shouldOpen = args.includes("--open");
+const reportMode = args.includes("--report");
 const shouldShowHelp = args.includes("--help") || args.includes("-h");
-const explicitArgs = args.filter((arg) => !["--open", "--help", "-h"].includes(arg));
+const explicitArgs = args.filter(
+  (arg) => !["--open", "--report", "--help", "-h"].includes(arg),
+);
 
 const usage = `Usage:
   npm run pdf -- <input.md> [output.pdf]
-  node scripts/build-pdf.js <input.md> [output.pdf] [--open]
+  node scripts/build-pdf.js <input.md> [output.pdf] [--open] [--report]
+
+Options:
+  --open    Open the generated PDF after building.
+  --report  Force formal report style (Times New Roman / Arial 12pt,
+            line spacing 1.5, justified, 2.5 cm margins).
 
 If <output.pdf> is omitted, the PDF is written next to the input file with the same basename.`;
 
@@ -111,6 +119,72 @@ const slugify = (value) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
 
+const inlineMermaidIncludes = (source, baseDir) => {
+  const includePattern = /^```mermaid([^\n]*)\n([\s\S]*?)^```[ \t]*$/gm;
+  return source.replace(includePattern, (match, infoTail) => {
+    const fileMatch = infoTail.match(/\bfile=(\S+)/);
+    if (!fileMatch) return match;
+    const filePath = fileMatch[1];
+    const otherInfo = infoTail.replace(/\bfile=\S+/, "").replace(/\s+/g, " ").trim();
+    const resolved = path.isAbsolute(filePath)
+      ? filePath
+      : path.resolve(baseDir, filePath);
+    try {
+      const content = fs.readFileSync(resolved, "utf8").replace(/\s+$/, "");
+      const newInfo = otherInfo ? "mermaid " + otherInfo : "mermaid";
+      return "```" + newInfo + "\n" + content + "\n```";
+    } catch (error) {
+      const message = error.code === "ENOENT"
+        ? "Mermaid include not found: " + filePath
+        : "Mermaid include error (" + filePath + "): " + error.message;
+      return "```\n" + message + "\n```";
+    }
+  });
+};
+
+const wrapLandscapeSections = (source) => {
+  const lines = source.split("\n");
+  const fenceWithLandscape = /^```mermaid\b[^\n]*\blandscape\b/;
+  const closingFence = /^```[ \t]*$/;
+  const headingLine = /^#{1,6}[ \t]/;
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!fenceWithLandscape.test(line)) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    let close = i + 1;
+    while (close < lines.length && !closingFence.test(lines[close])) close += 1;
+    if (close >= lines.length) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    let end = close + 1;
+    while (end < lines.length) {
+      if (headingLine.test(lines[end])) break;
+      if (fenceWithLandscape.test(lines[end])) break;
+      end += 1;
+    }
+    while (end > close + 1 && lines[end - 1].trim() === "") end -= 1;
+    const cleanedFence = line.replace(/\s+\blandscape(?:=\w+)?\b/, "");
+    out.push("");
+    out.push('<div class="diagram-landscape-page">');
+    out.push("");
+    out.push(cleanedFence);
+    for (let m = i + 1; m <= close; m += 1) out.push(lines[m]);
+    for (let m = close + 1; m < end; m += 1) out.push(lines[m]);
+    out.push("");
+    out.push("</div>");
+    out.push("");
+    i = end;
+  }
+  return out.join("\n");
+};
+
 const readMermaidBundle = () => {
   const packagePath = require.resolve("mermaid/package.json");
   const bundlePath = path.join(path.dirname(packagePath), "dist", "mermaid.min.js");
@@ -153,7 +227,6 @@ const buildToc = (headings) => {
     .join("");
 
   return `<section class="toc page-break-after">
-    <div class="eyebrow">Navigation</div>
     <h1>Sommaire</h1>
     <ol>${tocItems}</ol>
   </section>`;
@@ -183,13 +256,11 @@ const buildCover = (documentInfo) => {
     ["Auteur", documentInfo.metadata.author],
     ["Date", documentInfo.metadata.date],
     ["Référence", documentInfo.metadata.reference],
-    ["Source", documentInfo.sourceName],
   ].filter(([, value]) => value);
 
   return `<section class="cover page-break-after">
     <div class="cover-grid">
       <div>
-        <div class="eyebrow">Document</div>
         <h1>${escapeHtml(documentInfo.title)}</h1>
         ${documentInfo.subtitle ? `<p class="subtitle">${escapeHtml(documentInfo.subtitle)}</p>` : ""}
       </div>
@@ -202,7 +273,12 @@ const buildCover = (documentInfo) => {
   </section>`;
 };
 
-const createMarkdownRenderer = () => {
+const toFileUrl = (absolutePath) =>
+  "file://" + absolutePath.replace(/\\/g, "/").replace(/ /g, "%20");
+
+const isExternalUrl = (value) => /^([a-z][a-z0-9+.-]*:|\/\/|data:|#)/i.test(value);
+
+const createMarkdownRenderer = (baseDir) => {
   const markdown = new MarkdownIt({
     html: true,
     linkify: true,
@@ -218,14 +294,28 @@ const createMarkdownRenderer = () => {
     }),
   });
 
+  if (baseDir) {
+    markdown.renderer.rules.image = (tokens, idx, options, env, self) => {
+      const token = tokens[idx];
+      const src = token.attrGet("src");
+      if (src && !isExternalUrl(src)) {
+        token.attrSet("src", toFileUrl(path.resolve(baseDir, src)));
+      }
+      return self.renderToken(tokens, idx, options);
+    };
+  }
+
   const originalFence = markdown.renderer.rules.fence;
   markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
     const token = tokens[index];
     const language = token.info.trim().split(/\s+/)[0].toLowerCase();
 
     if (language === "mermaid") {
-      return `<figure class="diagram-card page-break-avoid">
-        <div class="diagram-toolbar">Diagramme Mermaid</div>
+      const info = token.info.trim();
+      const landscape = /\blandscape\b/.test(info);
+      const cardClass = "diagram-card page-break-avoid" + (landscape ? " diagram-landscape-page" : "");
+      return `<figure class="${cardClass}">
+        <div class="diagram-toolbar">Diagramme Mermaid${landscape ? " — Page paysage" : ""}</div>
         <div class="mermaid">${escapeHtml(token.content)}</div>
       </figure>`;
     }
@@ -236,9 +326,54 @@ const createMarkdownRenderer = () => {
   return markdown;
 };
 
-const buildHtml = (source, markdown, tokens, documentInfo) => {
+const reportStyles = `
+    @page {
+      size: A4 portrait;
+      margin: 25mm;
+    }
+
+    @page diagram-landscape {
+      size: A4 landscape;
+      margin: 25mm;
+    }
+
+    html, body, .document, .document p, .document li, .document blockquote,
+    .document td, .document th, .document dt, .document dd {
+      font-family: "Times New Roman", Times, serif;
+    }
+
+    .document {
+      font-size: 12pt;
+      line-height: 1.5;
+      text-align: justify;
+    }
+
+    .document p,
+    .document li,
+    .document blockquote,
+    .document dd {
+      text-align: justify;
+    }
+
+    .document h1,
+    .document h2,
+    .document h3,
+    .document h4,
+    .document h5,
+    .document h6 {
+      font-family: Arial, Helvetica, sans-serif;
+      text-align: left;
+    }
+
+    .cover {
+      min-height: 240mm;
+    }
+  `;
+
+const buildHtml = (source, markdown, tokens, documentInfo, options = {}) => {
   const mermaidBundle = readMermaidBundle();
   const content = markdown.render(source);
+  const extraStyles = options.reportMode ? reportStyles : "";
 
   return `<!doctype html>
 <html lang="fr">
@@ -264,6 +399,32 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
     @page {
       size: A4 portrait;
       margin: 14mm 13mm 15mm;
+    }
+
+    @page diagram-landscape {
+      size: A4 landscape;
+      margin: 13mm 14mm 15mm;
+    }
+
+    .diagram-landscape-page {
+      page: diagram-landscape;
+      page-break-before: always;
+      page-break-after: always;
+      margin: 0;
+    }
+
+    .diagram-landscape-page > .diagram-card {
+      margin-top: 0;
+    }
+
+    .diagram-landscape-page .mermaid svg {
+      max-height: 140mm !important;
+    }
+
+    .diagram-landscape-page > p,
+    .diagram-landscape-page > p em,
+    .diagram-landscape-page > p strong {
+      font-size: 11px;
     }
 
     * {
@@ -386,8 +547,11 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
 
     .toc h1 {
       margin: 3mm 0 7mm;
+      padding: 0;
+      border: 0;
       font-size: 34px;
       color: var(--brand-dark);
+      page-break-before: auto;
     }
 
     .toc ol {
@@ -630,7 +794,7 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
     }
 
     .mermaid svg {
-      width: 100% !important;
+      width: auto !important;
       max-width: 100% !important;
       max-height: 235mm !important;
       height: auto !important;
@@ -639,8 +803,22 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
 
     .mermaid svg text,
     .mermaid svg .nodeLabel,
+    .mermaid svg .edgeLabel,
+    .mermaid svg foreignObject div,
+    .mermaid svg foreignObject span,
+    .mermaid svg .label,
+    .mermaid svg .cluster-label {
+      font-size: 22px !important;
+    }
+
     .mermaid svg .edgeLabel {
-      font-size: 13px !important;
+      font-size: 19px !important;
+    }
+
+    .mermaid svg .cluster-label,
+    .mermaid svg .clusterLabel {
+      font-weight: 800 !important;
+      font-size: 24px !important;
     }
 
     .diagram-error {
@@ -673,6 +851,7 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
         break-inside: avoid;
       }
     }
+    ${extraStyles}
   </style>
 </head>
 <body>
@@ -689,7 +868,7 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
       deterministicIds: true,
       theme: "base",
       flowchart: {
-        useMaxWidth: true,
+        useMaxWidth: false,
         htmlLabels: true,
         curve: "basis",
         nodeSpacing: 28,
@@ -697,14 +876,21 @@ const buildHtml = (source, markdown, tokens, documentInfo) => {
         padding: 10
       },
       er: {
-        useMaxWidth: true,
+        useMaxWidth: false,
         layoutDirection: "TB",
         minEntityWidth: 110,
         minEntityHeight: 75,
         entityPadding: 12
       },
+      class: {
+        useMaxWidth: false
+      },
+      sequence: {
+        useMaxWidth: false
+      },
       themeVariables: {
         fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif",
+        fontSize: "22px",
         primaryColor: "#f3f6fa",
         primaryTextColor: "#253044",
         primaryBorderColor: "#9cadc4",
@@ -752,11 +938,13 @@ const main = async () => {
     throw new Error(`Input markdown not found: ${inputPath}`);
   }
 
-  const source = fs.readFileSync(inputPath, "utf8");
-  const markdown = createMarkdownRenderer();
+  const rawSource = fs.readFileSync(inputPath, "utf8");
+  const includedSource = inlineMermaidIncludes(rawSource, path.dirname(inputPath));
+  const source = wrapLandscapeSections(includedSource);
+  const markdown = createMarkdownRenderer(path.dirname(inputPath));
   const tokens = markdown.parse(source, {});
   const documentInfo = getDocumentInfo(source, inputPath);
-  const html = buildHtml(source, markdown, tokens, documentInfo);
+  const html = buildHtml(source, markdown, tokens, documentInfo, { reportMode });
   const htmlPath = outputPath.replace(/\.pdf$/i, ".html");
 
   fs.writeFileSync(htmlPath, html);
@@ -772,13 +960,20 @@ const main = async () => {
       console.error(error);
     });
 
-    await page.setContent(html, { waitUntil: ["domcontentloaded", "networkidle0"] });
+    await page.goto(toFileUrl(htmlPath), { waitUntil: ["domcontentloaded", "networkidle0"] });
     await page.waitForFunction("window.__MERMAID_RENDERED__ === true", { timeout: 30000 });
 
     const diagramErrors = await page.$$eval(".diagram-error", (nodes) => nodes.map((node) => node.textContent));
     if (diagramErrors.length > 0) {
       throw new Error(`Mermaid failed to render:\n${diagramErrors.join("\n\n")}`);
     }
+
+    const pdfMargin = reportMode
+      ? { top: "25mm", right: "25mm", bottom: "25mm", left: "25mm" }
+      : { top: "14mm", right: "13mm", bottom: "15mm", left: "13mm" };
+    const footerFont = reportMode
+      ? "9px 'Times New Roman', Times, serif"
+      : "9px Inter,Arial,sans-serif";
 
     await page.pdf({
       path: outputPath,
@@ -787,19 +982,10 @@ const main = async () => {
       printBackground: true,
       preferCSSPageSize: true,
       displayHeaderFooter: true,
-      margin: {
-        top: "14mm",
-        right: "13mm",
-        bottom: "15mm",
-        left: "13mm",
-      },
-      headerTemplate: `<div style="width:100%;font:9px Inter,Arial,sans-serif;color:#667085;padding:0 13mm;display:flex;justify-content:space-between;">
-        <span>${escapeHtml(documentInfo.title)}</span>
-        <span>${escapeHtml(documentInfo.metadata.reference || documentInfo.sourceName)}</span>
-      </div>`,
-      footerTemplate: `<div style="width:100%;font:9px Inter,Arial,sans-serif;color:#667085;padding:0 13mm;display:flex;justify-content:space-between;">
-        <span>Généré depuis ${escapeHtml(documentInfo.sourceName)}</span>
-        <span>Page <span class="pageNumber"></span>/<span class="totalPages"></span></span>
+      margin: pdfMargin,
+      headerTemplate: `<div></div>`,
+      footerTemplate: `<div style="width:100%;font:${footerFont};color:#667085;text-align:center;">
+        <span class="pageNumber"></span>
       </div>`,
     });
   } finally {
