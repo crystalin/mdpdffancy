@@ -1,0 +1,20 @@
+{
+  "name": "mdpdf",
+  "version": "1.0.0",
+  "description": "Convert Markdown files to styled portrait PDFs with Mermaid diagrams.",
+  "main": "scripts/build-pdf.js",
+  "scripts": {
+    "pdf": "node scripts/build-pdf.js",
+    "pdf:open": "node scripts/build-pdf.js --open"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "markdown-it": "^14.1.1",
+    "markdown-it-anchor": "^9.2.0",
+    "mermaid": "^11.14.0",
+    "puppeteer": "^24.42.0"
+  }
+}
